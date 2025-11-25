@@ -1,0 +1,368 @@
+% wsn_epsopsim.m
+% UAV-assisted WSN with EPSO clustering and Cluster Head Selection
+% Run in MATLAB R2016b or newer
+
+clear; close all; rng(1);
+
+%% Simulation Parameters
+N = 100;                     % Number of sensor nodes
+M = 100;                     % Deployment area: M x M (meters)
+minEnergy = 0.5; maxEnergy = 2.0; % Initial node energy range (J)
+E_elec = 50e-9;              % Eelec (J/bit)
+E_fs = 10e-12;               % Efs (J/bit/m^2)
+E_mp = 0.0013e-12;           % Emp (J/bit/m^4)
+EDA = 5e-9;                  % EDA (J/bit/message)
+d_default = 87;              % Not used, for reference
+packetSize = 4000;           % Data packet size (bits)
+packetHeader = 200;          % Header size (bits)
+controlSize = 200;           % Control message size (bits)
+d_thre = sqrt(E_fs / E_mp);
+
+% UAV path & hover points
+uav_alt = 50;               % altitude (m)
+uav_radius = 50;            % radius of circular path (m)
+uav_center = [M/2, M/2];     % center of network
+angles = [0, -pi/2, -pi, -3*pi/2]; % Clockwise
+hover_pos = zeros(4,2);
+for k=1:4
+    hover_pos(k,:) = uav_center + uav_radius*[cos(angles(k)), sin(angles(k))];
+end
+uav_positions = [hover_pos(:,1), hover_pos(:,2), repmat(uav_alt,4,1)];
+
+%% PSO parameters
+numParticles = 30;
+maxIterPSO = 80;
+numClusters = round(sqrt(N));
+W1 = 0.4; W2 = 0.4;
+w_inertia = 0.7;
+c1 = 1.5; c2 = 1.5;
+
+%% EPSO (CH election) parameters
+maxIterEPSO = 50;
+w_eps = 0.7; w1_eps = 1.4; w2_eps = 1.4;
+W3 = 0.2;
+
+%% Simulation control
+maxRounds = 6000;
+plotOn = true;
+
+%% Initialize nodes
+nodes = struct();
+nodes.id = (1:N)';
+nodes.pos = M * rand(N,2);
+nodes.energy = minEnergy + (maxEnergy-minEnergy) * rand(N,1);
+nodes.alive = true(N,1);
+nodes.isCH = false(N,1);
+nodes.clusterID = zeros(N,1);
+nodes.packet_sent = zeros(N,1);
+nodes.packet_recv = zeros(N,1);
+
+% Metrics storage
+alive_count = zeros(maxRounds,1);
+energy_consumed_total = zeros(maxRounds,1);
+packets_sent_total = zeros(maxRounds,1);
+packets_recv_total = zeros(maxRounds,1);
+
+%% Precompute pairwise distances (node-node)
+distNode = squareform(pdist(nodes.pos));
+
+%% Main simulation loop
+round = 0;
+while round < maxRounds && any(nodes.alive)
+    round = round + 1;
+    fprintf('Round %d: Alive nodes = %d\n', round, sum(nodes.alive));
+    
+    % Reset per-round counters
+    packets_sent = 0;
+    packets_received = 0;
+    energy_this_round = 0;
+    
+    %% A: PSO cluster formation
+    aliveIdx = find(nodes.alive);
+    alivePos = nodes.pos(aliveIdx,:);
+    aliveEnergy = nodes.energy(aliveIdx);
+    kClusters = min(numClusters, numel(aliveIdx));
+    % PSO for cluster centroids
+    pso_centroids = pso_cluster_coordinates(alivePos, kClusters, numParticles, maxIterPSO, W1, W2, w_inertia, c1, c2, M);
+    % Map to nearest alive nodes for CH candidates
+    centroid_to_node = zeros(kClusters,1);
+    for k=1:kClusters
+        dists = sqrt(sum((alivePos - pso_centroids(k,:)).^2,2));
+        [~, idx] = min(dists);
+        centroid_to_node(k) = aliveIdx(idx);
+    end
+    % Assign cluster
+    dist_to_centroids = pdist2(alivePos, pso_centroids);
+    [~, assign] = min(dist_to_centroids, [], 2);
+    nodes.clusterID(aliveIdx) = assign;
+    
+    %% B: EPSO CH election per cluster
+    nodes.isCH(:) = false;
+    for c = 1:kClusters
+        members = aliveIdx(assign == c);
+        if isempty(members), continue; end
+        chosenCH = epsop_select_ch(members, nodes, uav_positions, W1, W2, W3, maxIterEPSO, w_eps, w1_eps, w2_eps);
+        nodes.isCH(chosenCH) = true;
+    end
+    CHids = find(nodes.isCH);
+    
+    %% C: Control messages energy cost (for all alive nodes)
+    for i = aliveIdx'
+        e_rx = energyRx(controlSize, E_elec);
+        nodes.energy(i) = nodes.energy(i) - e_rx;
+        energy_this_round = energy_this_round + e_rx;
+        if nodes.energy(i) <= 0
+            nodes.alive(i) = false;
+        end
+    end
+    
+    %% D: Data Transmission Logic
+    avgUAVtoAll = zeros(4,1);
+    for h=1:4
+        horiz_dist = sqrt(sum((nodes.pos(:,1:2) - repmat(hover_pos(h,:), N,1)).^2, 2));
+        total_dist = sqrt(horiz_dist.^2 + uav_alt^2);
+        avgUAVtoAll(h) = mean(total_dist(nodes.alive));
+    end
+    avg_all_positions = mean(avgUAVtoAll);
+    
+    for i = aliveIdx'
+        if nodes.isCH(i), continue; end
+        horiz_dists = sqrt(sum((repmat(nodes.pos(i,1:2),4,1) - hover_pos).^2, 2));
+        d_to_uav = min(sqrt(horiz_dists.^2 + uav_alt^2));
+        if d_to_uav < avg_all_positions
+            tx_dist = d_to_uav;
+            Etx = energyTx(packetSize, tx_dist, E_fs, E_mp, d_thre, E_elec);
+            nodes.energy(i) = nodes.energy(i) - Etx;
+            energy_this_round = energy_this_round + Etx;
+            packets_sent = packets_sent + 1;
+            packets_received = packets_received + 1;
+            nodes.packet_sent(i) = nodes.packet_sent(i) + 1;
+        else
+            ch_id = find(nodes.isCH & nodes.clusterID == nodes.clusterID(i), 1);
+            if isempty(ch_id)
+                tx_dist = d_to_uav;
+                Etx = energyTx(packetSize, tx_dist, E_fs, E_mp, d_thre, E_elec);
+                nodes.energy(i) = nodes.energy(i) - Etx;
+                energy_this_round = energy_this_round + Etx;
+                packets_sent = packets_sent + 1;
+                packets_received = packets_received + 1;
+                nodes.packet_sent(i) = nodes.packet_sent(i) + 1;
+            else
+                d_to_ch = sqrt(sum((nodes.pos(i,:) - nodes.pos(ch_id,:)).^2));
+                Etx1 = energyTx(packetSize, d_to_ch, E_fs, E_mp, d_thre, E_elec);
+                nodes.energy(i) = nodes.energy(i) - Etx1;
+                energy_this_round = energy_this_round + Etx1;
+                packets_sent = packets_sent + 1;
+                nodes.packet_sent(i) = nodes.packet_sent(i) + 1;
+                Erx = energyRx(packetSize, E_elec);
+                nodes.energy(ch_id) = nodes.energy(ch_id) - Erx;
+                energy_this_round = energy_this_round + Erx;
+                nodes.packet_recv(ch_id) = nodes.packet_recv(ch_id) + 1;
+            end
+        end
+        if nodes.energy(i) <= 0
+            nodes.alive(i) = false;
+            nodes.energy(i) = 0;
+        end
+    end
+    
+    % CHs send to UAV
+    for ch = CHids'
+        if ~nodes.alive(ch), continue; end
+        e_agg = EDA * packetSize;
+        nodes.energy(ch) = nodes.energy(ch) - e_agg;
+        energy_this_round = energy_this_round + e_agg;
+        horiz_dists = sqrt(sum((repmat(nodes.pos(ch,1:2),4,1) - hover_pos).^2, 2));
+        d_to_uav = min(sqrt(horiz_dists.^2 + uav_alt^2));
+        Etx_ch = energyTx(packetSize, d_to_uav, E_fs, E_mp, d_thre, E_elec);
+        nodes.energy(ch) = nodes.energy(ch) - Etx_ch;
+        energy_this_round = energy_this_round + Etx_ch;
+        packets_sent = packets_sent + 1;
+        packets_received = packets_received + 1;
+        nodes.packet_sent(ch) = nodes.packet_sent(ch) + 1;
+        if nodes.energy(ch) <= 0
+            nodes.alive(ch) = false;
+            nodes.energy(ch) = 0;
+        end
+    end
+    
+    % Update metrics
+    alive_count(round) = sum(nodes.alive);
+    energy_consumed_total(round) = energy_this_round;
+    packets_sent_total(round) = packets_sent;
+    packets_recv_total(round) = packets_received;
+    
+    if ~any(nodes.alive), break; end
+end
+
+% Trim arrays
+alive_count = alive_count(1:round);
+energy_consumed_total = energy_consumed_total(1:round);
+packets_sent_total = packets_sent_total(1:round);
+packets_recv_total = packets_recv_total(1:round);
+
+% Correct Packet Delivery Ratio (PDR) calculation
+PDR_round = 100 * (packets_recv_total ./ max(1, packets_sent_total));
+PDR_overall = 100 * (sum(packets_recv_total) / max(1, sum(packets_sent_total)));
+
+% Display results
+fprintf('\nSimulation finished after %d rounds\n', round);
+fprintf('Final alive nodes: %d\n', alive_count(end));
+fprintf('Total packets sent: %d, received: %d, PDR overall = %.2f%%\n', ...
+    sum(packets_sent_total), sum(packets_recv_total), PDR_overall);
+fprintf('Total energy consumed: %.4f J\n', sum(energy_consumed_total));
+
+% Plotting each metric in separate figures
+if plotOn
+    figure;
+    plot(1:round, alive_count, '-o');
+    xlabel('Round'); ylabel('Alive Nodes');
+    grid on; title('Alive Nodes per Round');
+
+    figure;
+    plot(1:round, energy_consumed_total, '-s');
+    xlabel('Round'); ylabel('Energy Consumed (J)');
+    grid on; title('Energy Consumption per Round');
+
+    figure;
+    plot(1:round, packets_sent_total, '-d');
+    xlabel('Round'); ylabel('Packets Sent');
+    grid on; title('Packets Sent per Round');
+
+    figure;
+    plot(1:round, PDR_round, '-^');
+    xlabel('Round'); ylabel('Packet Delivery Ratio (%)');
+    grid on; title('PDR per Round');
+end
+
+%% ------------------ Subfunctions -----------------------
+
+function E = energyTx(r_bits, dis, E_fs, E_mp, d_thre, E_elec)
+    if dis < d_thre
+        Eamp = E_fs * (dis^2);
+    else
+        Eamp = E_mp * (dis^4);
+    end
+    E = r_bits * E_elec + r_bits * Eamp;
+end
+
+function E = energyRx(r_bits, E_elec)
+    E = r_bits * E_elec;
+end
+
+function centroids = pso_cluster_coordinates(positions, k, numParticles, maxIt, W1, W2, w_inertia, c1, c2, M)
+    npos = size(positions,1);
+    dim = 2 * k;
+    lb = repmat([0,0],1,k);
+    ub = repmat([M, M],1,k);
+    X = zeros(numParticles, dim);
+    V = zeros(numParticles, dim);
+    pbest = zeros(numParticles, dim);
+    pbest_val = inf(numParticles,1);
+    for p=1:numParticles
+        sel = randsample(npos, k, true);
+        cent = positions(sel,:) + randn(k,2);
+        X(p,:) = reshape(cent', 1, []);
+        V(p,:) = 0.1 * (rand(1,dim)-0.5);
+        pbest(p,:) = X(p,:);
+        pbest_val(p) = cluster_fitness(reshape(X(p,:),2,[])', positions, W1, W2);
+    end
+    [gbest_val, idx] = min(pbest_val);
+    gbest = pbest(idx,:);
+    for it=1:maxIt
+        for p=1:numParticles
+            V(p,:) = w_inertia*V(p,:) + c1*rand*(pbest(p,:)-X(p,:)) + c2*rand*(gbest - X(p,:));
+            V(p,:) = max(min(V(p,:), (ub-lb)), -(ub-lb));
+            X(p,:) = X(p,:) + V(p,:);
+            X(p,:) = max(X(p,:), lb);
+            X(p,:) = min(X(p,:), ub);
+            val = cluster_fitness(reshape(X(p,:),2,[])', positions, W1, W2);
+            if val < pbest_val(p)
+                pbest_val(p) = val;
+                pbest(p,:) = X(p,:);
+                if val < gbest_val
+                    gbest_val = val;
+                    gbest = X(p,:);
+                end
+            end
+        end
+    end
+    centroids = reshape(gbest, 2, [])';
+end
+
+function f = cluster_fitness(centroids, positions, W1_local, W2_local)
+    k_local = size(centroids,1);
+    npos_local = size(positions,1);
+    dmat = pdist2(positions, centroids);
+    [dmin, ~] = min(dmat, [], 2);
+    avgdist = mean(dmin);
+    avgEratio = 1; % simplified for static clustering
+    S = mean(sum(dmat==min(dmat,[],2),1));
+    if isempty(S) || S==0; S = 1; end
+    f = W1_local * avgdist + W2_local * avgEratio + (1 - W1_local - W2_local) * (1/S);
+end
+
+function chosen = epsop_select_ch(members, nodes_local, uav_pos_all, W1_e, W2_e, W3_e, maxItEPSO, win, c1e, c2e)
+    mcount = numel(members);
+    if mcount == 1
+        chosen = members(1);
+        return;
+    end
+    numP = min(20, 4*mcount);
+    X = rand(numP,1) * (mcount-1) + 1;
+    V = zeros(numP,1);
+    pbest = X; pbest_val = inf(numP,1);
+    for p=1:numP
+        idx = round(X(p));
+        idx = min(max(idx,1),mcount);
+        node_id = members(idx);
+        pbest_val(p) = ch_fitness(node_id, members, nodes_local, uav_pos_all, W1_e, W2_e, W3_e);
+    end
+    [gbest_val, idxg] = min(pbest_val);
+    gbest = pbest(idxg);
+    for it=1:maxItEPSO
+        for p=1:numP
+            V(p) = win*V(p) + c1e*rand*(pbest(p)-X(p)) + c2e*rand*(gbest - X(p));
+            X(p) = X(p) + V(p);
+            X(p) = min(max(X(p), 1), mcount);
+            idx = round(X(p));
+            idx = min(max(idx,1),mcount);
+            node_id = members(idx);
+            val = ch_fitness(node_id, members, nodes_local, uav_pos_all, W1_e, W2_e, W3_e);
+            if val < pbest_val(p)
+                pbest_val(p) = val;
+                pbest(p) = X(p);
+                if val < gbest_val
+                    gbest_val = val;
+                    gbest = X(p);
+                end
+            end
+        end
+    end
+    chosen_idx = round(gbest);
+    chosen_idx = min(max(chosen_idx,1), mcount);
+    chosen = members(chosen_idx);
+end
+
+function val = ch_fitness(node_id, members_local, nodes_local, uav_pos_all, W1f, W2f, W3f)
+    m = numel(members_local);
+    if m==0
+        val = inf;
+        return;
+    end
+    ch_pos = nodes_local.pos(node_id,:);
+    mem_pos = nodes_local.pos(members_local,:);
+    dists = sqrt(sum((mem_pos - ch_pos).^2,2));
+    avgd = mean(dists);
+    E_Mi = nodes_local.energy(members_local);
+    E_Ci = nodes_local.energy(node_id);
+    if E_Ci <= 0
+        Eratio = inf;
+    else
+        Eratio = sum(E_Mi) / (E_Ci * m);
+    end
+    horiz = sqrt(sum((repmat(ch_pos,4,1) - uav_pos_all(:,1:2)).^2, 2));
+    d_uav = mean(sqrt(horiz.^2 + uav_pos_all(:,3).^2));
+    S = m;
+    val = W1f * avgd + W2f * Eratio + W3f * d_uav + (1 - W1f - W2f - W3f) * (1 / max(1,S));
+end
